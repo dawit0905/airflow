@@ -6592,6 +6592,85 @@ class TestTriggerFailureRecording:
         assert list(supervisor.persisted_event_seqs) == [7, 8]
         assert [c.args[0] for c in incr.call_args_list] == ["triggers.succeeded", "triggers.failed"]
 
+    @pytest.mark.parametrize(
+        ("code", "message"),
+        [
+            pytest.param(
+                1366,
+                "Incorrect string value: '\\xF0\\x9F\\x98\\x80' for column 'partition_key' at row 1",
+                id="4-byte-character-in-utf8mb3",
+            ),
+            pytest.param(
+                3140,
+                'Invalid JSON text: "Invalid value." at position 10 in value for column '
+                "'task_instance.next_kwargs'.",
+                id="nan-or-infinity",
+            ),
+            pytest.param(
+                3157,
+                "The JSON document exceeds the maximum depth of 100.",
+                id="json-too-deep",
+            ),
+        ],
+    )
+    def test_an_event_mysql_refuses_with_operational_error_fails_its_trigger(
+        self, supervisor, mocker, code, message
+    ):
+        submit = mocker.patch.object(Trigger, "submit_failure", autospec=True)
+        refused = OperationalError("UPDATE task_instance", {}, Exception(code, message))
+        mocker.patch.object(
+            TriggerRunnerSupervisor, "on_trigger_event", autospec=True, side_effect=[refused, None]
+        )
+        events = [
+            TriggerEventEntry(1, TriggerEvent("refused"), 7),
+            TriggerEventEntry(2, TriggerEvent("ok"), 8),
+        ]
+        supervisor._handle_request(
+            messages.TriggerStateChanges(events=events), log=MagicMock(spec=FilteringBoundLogger), req_id=1
+        )
+
+        supervisor.handle_events()
+        supervisor.handle_recovered_triggers()
+        supervisor.handle_failed_triggers()
+
+        reason = f"The database refused the trigger event: Exception: ({code}, {message!r})"
+        submit.assert_called_once_with(
+            trigger_id=1,
+            exc=[f"{reason}\n"],
+            triggerer_id=None,
+            failure=RecordedFailure(consecutive_failures=1, error=reason),
+        )
+        assert list(supervisor.persisted_event_seqs) == [7, 8]
+
+    @pytest.mark.parametrize(
+        "cause",
+        [
+            pytest.param(Exception(2013, "Lost connection to MySQL server during query"), id="mysql-lost"),
+            pytest.param(Exception(2006, "MySQL server has gone away"), id="mysql-gone-away"),
+            pytest.param(Exception("server closed the connection unexpectedly"), id="postgres"),
+        ],
+    )
+    def test_an_operational_error_that_is_not_a_refusal_still_raises(self, supervisor, mocker, cause):
+        submit = mocker.patch.object(Trigger, "submit_failure", autospec=True)
+        mocker.patch.object(
+            TriggerRunnerSupervisor,
+            "on_trigger_event",
+            autospec=True,
+            side_effect=OperationalError("UPDATE task_instance", {}, cause),
+        )
+        supervisor._handle_request(
+            messages.TriggerStateChanges(events=[TriggerEventEntry(1, TriggerEvent("lost"), 7)]),
+            log=MagicMock(spec=FilteringBoundLogger),
+            req_id=1,
+        )
+
+        with pytest.raises(OperationalError):
+            supervisor.handle_events()
+
+        supervisor.handle_failed_triggers()
+        submit.assert_not_called()
+        assert list(supervisor.persisted_event_seqs) == []
+
     @staticmethod
     def _refuse_event(supervisor, mocker, *, finished):
         """Send an event of the running trigger 1 that the database refuses, and handle it as run_once does."""

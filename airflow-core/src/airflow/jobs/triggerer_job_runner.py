@@ -59,7 +59,7 @@ from opentelemetry.trace import Status, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import BaseModel, Field, TypeAdapter
 from sqlalchemy import func, select
-from sqlalchemy.exc import DataError
+from sqlalchemy.exc import DataError, DBAPIError, OperationalError
 from structlog.contextvars import bind_contextvars as bind_log_contextvars
 
 from airflow._shared.module_loading import import_string
@@ -369,6 +369,25 @@ TRIGGER_ERROR_MAX_LENGTH = 1000
 # A trigger that stays up this long has recovered, so one that crashes after
 # running a while is not counted as failing ever since its first crash.
 TRIGGER_RECOVERY_UPTIME = 120.0
+
+# MySQL refuses these values with OperationalError rather than DataError. A lost connection (2006, 2013),
+# for example over max_allowed_packet, is left out: storing the event again may succeed.
+_MYSQL_REFUSED_VALUE_ERRORS = frozenset(
+    {
+        1366,  # a 4-byte character, such as an emoji, in a utf8mb3 column
+        3140,  # NaN or Infinity, which json.dumps writes as tokens that are not valid JSON
+        3157,  # JSON nested deeper than 100 levels
+    }
+)
+
+
+def _is_refused_for_good(error: DBAPIError) -> bool:
+    """Whether the database refused a value it would refuse on every retry."""
+    if isinstance(error, DataError):
+        return True
+    # Only MySQL's driver, of the supported backends, gives an int error code as the first argument.
+    args = getattr(error.orig, "args", ())
+    return isinstance(error, OperationalError) and bool(args) and args[0] in _MYSQL_REFUSED_VALUE_ERRORS
 
 
 def format_trigger_error(exc: list[str] | None) -> str:
@@ -1098,9 +1117,9 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
             try:
                 # Tell the model to wake up its tasks
                 self.on_trigger_event(trigger_id=entry.trigger_id, event=entry.event)
-            except DataError as e:
-                # MySQL refuses a NaN or Infinity in an event with OperationalError, which still raises;
-                # tracked at https://github.com/apache/airflow/issues/78596
+            except (DataError, OperationalError) as e:
+                if not _is_refused_for_good(e):
+                    raise
                 self._fail_trigger_of_refused_event(entry.trigger_id, e)
             else:
                 # Emit stat event
@@ -1111,7 +1130,7 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
             if entry.persist_seq is not None:
                 self.persisted_event_seqs.append(entry.persist_seq)
 
-    def _fail_trigger_of_refused_event(self, trigger_id: int, error: DataError) -> None:
+    def _fail_trigger_of_refused_event(self, trigger_id: int, error: DBAPIError) -> None:
         """Fail the trigger of an event the database refuses, as it would refuse it on every retry."""
         cause = error.orig or error
         # Postgres adds a CONTEXT line that quotes the refused JSON, and the API shows the reason.

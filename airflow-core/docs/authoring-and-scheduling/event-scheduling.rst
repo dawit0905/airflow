@@ -456,10 +456,12 @@ abandoned and the broker redelivers those events.
 
 **An event the database refuses**: when storing a ``TriggerEvent`` fails
 with a ``DataError`` (a value the database refuses, such as a NUL
-character where PostgreSQL stores or indexes it as ``jsonb``), every
-redelivery would be refused again. The triggerer therefore confirms the
-event as if it had been stored: the subscriber counts as ``acked``, not
-``failed``, in the raw event's
+character where PostgreSQL stores or indexes it as ``jsonb``), or on
+MySQL with an ``OperationalError`` for such a value (a ``NaN`` or
+``Infinity``, a 4-byte character in a ``utf8mb3`` column, or JSON nested
+deeper than 100 levels), every redelivery would be refused again. The
+triggerer therefore confirms the event as if it had been stored: the
+subscriber counts as ``acked``, not ``failed``, in the raw event's
 :class:`~airflow.triggers.shared_stream.AdvanceOutcome`. The producer of
 the Apache Kafka provider's ``KafkaSharedStreamTrigger``, for example,
 then commits past the raw event without sending it to ``dlq_topic``, as
