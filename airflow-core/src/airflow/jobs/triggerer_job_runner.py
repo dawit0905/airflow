@@ -385,9 +385,10 @@ def _is_refused_for_good(error: DBAPIError) -> bool:
     """Whether the database refused a value it would refuse on every retry."""
     if isinstance(error, DataError):
         return True
+    if not isinstance(error, OperationalError) or error.orig is None or not error.orig.args:
+        return False
     # Only MySQL's driver, of the supported backends, gives an int error code as the first argument.
-    args = getattr(error.orig, "args", ())
-    return isinstance(error, OperationalError) and bool(args) and args[0] in _MYSQL_REFUSED_VALUE_ERRORS
+    return error.orig.args[0] in _MYSQL_REFUSED_VALUE_ERRORS
 
 
 def format_trigger_error(exc: list[str] | None) -> str:
